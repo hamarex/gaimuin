@@ -83,6 +83,8 @@ export function splitPage(pg, maxPlain = 1800) {
   return chunks.map((c, i) => ({ title: i ? `${pg.title}（続き）` : pg.title, names: i ? [] : pg.names, cont: i > 0, html: html(c) }));
 }
 
+const fieldTag = (s) => s.match(/<!--\s*field:\s*([a-z]+)\s*-->/)?.[1] ?? null;
+
 function parseOx(lines, no, ox) {
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^- Q(\d+)[.．]\s*(.*)$/);
@@ -96,7 +98,7 @@ function parseOx(lines, no, ox) {
     }
     if (answer === null) throw new Error(`第${no}章 Q${m[1]}: 答えが読めません`);
     const sec = m[2].match(/<!--\s*sec:\s*(.*?)\s*-->/);
-    ox.push({ id: `c${pad(no)}-ox-${pad(+m[1])}`, text: renderInline(m[2]), answer, explain: renderInline(explain), sec: sec ? sec[1] : null });
+    ox.push({ id: `c${pad(no)}-ox-${pad(+m[1])}`, text: renderInline(m[2]), answer, explain: renderInline(explain), sec: sec ? sec[1] : null, field: fieldTag(m[2]) });
   }
 }
 
@@ -106,7 +108,7 @@ function parseMc(text, no) {
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^- 問(\d+)[.．]\s*(.*)$/);
     if (!m) continue;
-    const q = { id: `c${pad(no)}-mc-${pad(+m[1])}`, stem: m[2], items: [], choices: [], answer: 0, explain: [], tip: null };
+    const q = { id: `c${pad(no)}-mc-${pad(+m[1])}`, stem: m[2], items: [], choices: [], answer: 0, explain: [], tip: null, field: fieldTag(m[2]) };
     const extra = [];
     let inExp = false;
     let j = i + 1;
@@ -115,8 +117,9 @@ function parseMc(text, no) {
       const body = l.replace(/^\s+- /, '');
       if (/^答えと解説/.test(body)) { inExp = true; continue; }
       if (inExp) {
-        const a = body.match(/^答え[：:]\s*\**\s*(\d)/);
-        if (a) q.answer = +a[1];
+        // 「答え：3」は1つ選ぶ、「答え：2・4」は2つ選ぶ
+        const a = body.match(/^答え[：:]\s*\**\s*([1-5])(?:\s*[・,、]\s*([1-5]))?/);
+        if (a) q.answer = a[2] ? [+a[1], +a[2]].sort() : +a[1];
         else if (/^絞り込みのコツ[：:]/.test(body)) q.tip = renderInline(body.replace(/^絞り込みのコツ[：:]\s*/, ''));
         else q.explain.push(renderInline(body));
         continue;
@@ -129,6 +132,7 @@ function parseMc(text, no) {
       else extra.push(body);
     }
     q.stem = [m[2], ...extra].map(renderInline).join('<br>');
+    if (Array.isArray(q.answer) && q.answer[0] === q.answer[1]) throw new Error(`第${no}章 問${m[1]}: 2つの答えが同じです`);
     if (!q.answer || q.choices.length !== 5) throw new Error(`第${no}章 問${m[1]}: 答え/選択肢が読めません`);
     mc.push(q);
     i = j - 1;
@@ -188,4 +192,51 @@ export function parseChapter(mdText, choiceText, no) {
   parseOx(lines, no, ox);
   const mc = parseMc(choiceText, no);
   return { no, title, headingCount, basePages, lessons, ox, mc };
+}
+
+// 追補ファイル（NNs_supplement.md）。既存のレッスン分割・ページIDを変えずに追記する。
+//   ## append <ページID>            既存ページの末尾に本文を追記
+//   ## page <レッスンID> <タイトル>   レッスンの末尾にページを追加
+// 各ブロック内の「- Q番号.」はそのページの確認クイズになる
+export function applySupplement(chapter, text) {
+  const blocks = [];
+  for (const l of text.split('\n')) {
+    const h = l.match(/^## (append|page) +(\S+) *(.*)$/);
+    if (h) blocks.push({ kind: h[1], target: h[2], head: h[3], lines: [] });
+    else if (blocks.length) blocks.at(-1).lines.push(l);
+  }
+  const pages = () => chapter.lessons.flatMap((l) => l.pages);
+  for (const b of blocks) {
+    const body = [], quiz = [];
+    let inQ = false;
+    for (const l of b.lines) {
+      if (/^- Q\d+[.．]/.test(l)) inQ = true;
+      else if (!/^\s+- /.test(l)) inQ = false;
+      (inQ ? quiz : body).push(l);
+    }
+    let page, lesson;
+    if (b.kind === 'append') {
+      page = pages().find((p) => p.id === b.target);
+      if (!page) throw new Error(`第${chapter.no}章 追補: ページ ${b.target} がありません`);
+      lesson = chapter.lessons.find((l) => l.pages.includes(page));
+      page.html += renderBody(body);
+    } else {
+      lesson = chapter.lessons.find((l) => l.id === b.target);
+      if (!lesson) throw new Error(`第${chapter.no}章 追補: レッスン ${b.target} がありません`);
+      const title = b.head.replace(/<!--[\s\S]*?-->/g, '').trim();
+      page = { id: `${lesson.id}-p${pad(lesson.pages.length + 1)}`, title, names: [title], cont: false, extra: true, html: renderBody(body), oxIds: [] };
+      if (!title || !body.some((l) => l.trim())) throw new Error(`第${chapter.no}章 追補: ${b.target} の追加ページにタイトルか本文がありません`);
+      lesson.pages.push(page);
+    }
+    const added = [];
+    parseOx(quiz, chapter.no, added);
+    const field = fieldTag(b.head);
+    for (const q of added) {
+      q.field ??= field;
+      q.lesson = lesson.id;
+      q.sec = page.title;
+      page.oxIds.push(q.id);
+      chapter.ox.push(q);
+    }
+  }
 }

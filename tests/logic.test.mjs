@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-const L = createRequire(import.meta.url)('../app/logic.js');
+const L = createRequire(import.meta.url)('../docs/logic.js');
 
 const pad = (n) => String(n).padStart(2, '0');
 function dummyChapter(no, nOx, nMc) {
@@ -229,5 +229,107 @@ test('position.page: あり/なし両方読める、不正な page は拒否', (
     const j = JSON.stringify({ ...base, position: { ch: 1, lessonId: 'a', page: bad } });
     assert.ok(L.importProgress(j, base).error, 'bad page ' + bad);
     assert.equal(L.loadProgress(st({ ...base, position: { ch: 1, lessonId: 'a', page: bad } })).ok, false);
+  }
+});
+
+// ---------- 五肢「2つ選ぶ」形式 ----------
+const two = { id: 'c01-mc-90', answer: [2, 4] };
+
+test('isMulti', () => {
+  assert.equal(L.isMulti(two), true);
+  assert.equal(L.isMulti({ answer: 3 }), false);
+  assert.equal(L.isMulti({ answer: true }), false);
+});
+
+test('gradeMc 2つ選ぶ: 正しい肢1つにつき5点、順不同', () => {
+  assert.deepEqual(L.gradeMc(two, [2, 4]), { correct: true, points: 10, max: 10 });
+  assert.deepEqual(L.gradeMc(two, [4, 2]), { correct: true, points: 10, max: 10 });
+  assert.deepEqual(L.gradeMc(two, [2, 3]), { correct: false, points: 5, max: 10 });
+  assert.deepEqual(L.gradeMc(two, [4]), { correct: false, points: 5, max: 10 });
+  assert.deepEqual(L.gradeMc(two, [1, 3]), { correct: false, points: 0, max: 10 });
+});
+
+test('gradeMc 2つ選ぶ: 3つ以上・重複・型違いは水増しできない', () => {
+  assert.equal(L.gradeMc(two, [1, 2, 4]).points, 0);
+  assert.equal(L.gradeMc(two, [2, 2]).points, 0);
+  for (const a of [2, null, undefined, [], '24']) assert.equal(L.gradeMc(two, a).points, 0, String(a));
+});
+
+test('gradeMc 単一 / gradeOx の点数', () => {
+  assert.deepEqual(L.gradeMc({ answer: 2 }, 2), { correct: true, points: 10, max: 10 });
+  assert.deepEqual(L.gradeMc({ answer: 2 }, [2]), { correct: false, points: 0, max: 10 });
+  assert.deepEqual(L.gradeOx({ answer: false }, false), { correct: true, points: 2, max: 2 });
+  assert.equal(L.grade(two, [2, 3]).points, 5);
+  assert.equal(L.grade({ answer: true }, true).points, 2);
+});
+
+test('togglePick: 2つまで、再クリックで解除、元の配列は変えない', () => {
+  assert.deepEqual(L.togglePick(undefined, 4), [4]);
+  assert.deepEqual(L.togglePick([4], 2), [2, 4]);
+  const cur = [2, 4];
+  assert.deepEqual(L.togglePick(cur, 5), [2, 4]);
+  assert.deepEqual(L.togglePick(cur, 4), [2]);
+  assert.deepEqual(cur, [2, 4]);
+});
+
+test('formatAnswer', () => {
+  assert.equal(L.formatAnswer({ answer: true }, true), '○');
+  assert.equal(L.formatAnswer({ answer: 3, stem: 's' }, 3), '3番');
+  assert.equal(L.formatAnswer(two, [2, 4]), '2番・4番');
+  assert.equal(L.formatAnswer(two, undefined), '未回答');
+  assert.equal(L.formatAnswer(two, []), '未回答');
+});
+
+test('scoreExam: 部分点と分野別集計', () => {
+  const e = { ox: [{ id: 'c02-ox-01', answer: true, field: 'fiea' }], mc: [{ id: 'c02-mc-01', answer: [1, 2], field: 'fiea' }] };
+  const r = L.scoreExam(e, { 'c02-ox-01': true, 'c02-mc-01': [1, 5] });
+  assert.equal(r.points, 7);
+  assert.deepEqual(r.byField.fiea, { correct: 1, total: 2, points: 7, max: 12 });
+  assert.deepEqual(r.byChapter[2], { correct: 1, total: 2, points: 7, max: 12 });
+});
+
+test('BLUEPRINT: 模試の構成 ○×70・2つ選ぶ15・単一15・440点', () => {
+  const sum = (k) => L.BLUEPRINT.reduce((a, f) => a + f[k], 0);
+  assert.equal(sum('ox'), 70);
+  assert.equal(sum('multi'), 15);
+  assert.equal(sum('single'), 15);
+  assert.equal(sum('ox') * 2 + (sum('multi') + sum('single')) * 10, 440);
+  assert.equal(L.EXAM_MINUTES, 160);
+});
+
+test('chapterTestRate: 部分点を含めた得点率', () => {
+  assert.equal(L.chapterTestRate(25, 40), 0.625);
+  assert.equal(L.chapterTestRate(0, 0), 0);
+});
+
+// 旧形式の保存データがそのまま読めること
+test('旧進捗データ（章末テスト・誤答・メモ）は読み込める', () => {
+  const old = { version: 1, position: { ch: 2, lessonId: 'c02-l01', page: 3 }, lessonsDone: ['c01-l01'], quizResults: { 'c01-mc-01': { correct: false, ts: 1 } }, wrongLog: ['c01-mc-01'], chapterTest: { 1: { score: 0.75, passed: true } }, reports: [{ id: 'c01-l01-p01', memo: 'x', ts: 1 }], settings: { passRate: 0.7, unlockAll: false } };
+  const r = L.loadProgress({ getItem: () => JSON.stringify(old) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.progress, old);
+});
+
+// 実データに対する出題の検証
+test('実データ: buildExam は常に 70+15+15・440点、分野配分どおり・重複なし', async () => {
+  const { buildData } = await import('../tools/build.mjs');
+  const real = buildData().data;
+  let s = 12345;
+  const rng = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  for (let n = 0; n < 300; n++) {
+    const e = L.buildExam(real, rng);
+    assert.equal(e.ox.length, 70);
+    assert.equal(e.mc.filter(L.isMulti).length, 15);
+    assert.equal(e.mc.filter((q) => !L.isMulti(q)).length, 15);
+    assert.equal(new Set([...e.ox, ...e.mc].map((q) => q.id)).size, 100);
+    for (const f of L.BLUEPRINT) {
+      assert.equal(e.ox.filter((q) => q.field === f.key).length, f.ox, f.key + ' ox');
+      assert.equal(e.mc.filter((q) => q.field === f.key && L.isMulti(q)).length, f.multi, f.key + ' multi');
+      assert.equal(e.mc.filter((q) => q.field === f.key && !L.isMulti(q)).length, f.single, f.key + ' single');
+    }
+    const answers = Object.fromEntries([...e.ox, ...e.mc].map((q) => [q.id, q.answer]));
+    const r = L.scoreExam(e, answers);
+    assert.equal(r.points, 440);
+    assert.equal(r.max, 440);
   }
 });

@@ -2,10 +2,62 @@
   'use strict';
 
   var KEY = 'gaimuin.progress.v1';
-  var OX_N = 70, MC_N = 30, OX_PT = 2, MC_PT = 10, PASS_PT = 308;
+  var OX_N = 70, MC_SINGLE_N = 15, MC_MULTI_N = 15, OX_PT = 2, MC_PT = 10, MULTI_HIT_PT = 5, PASS_PT = 308;
+  var EXAM_MINUTES = 160;
 
-  function gradeOx(q, ans) { return { correct: ans === q.answer }; }
-  function gradeMc(q, ans) { return { correct: ans === q.answer }; }
+  // 総仕上げの分野配分（模擬試験の構成）。ox=○×、multi=五肢で2つ選ぶ、single=五肢で1つ選ぶ
+  var BLUEPRINT = [
+    { key: 'fiea', label: '金融商品取引法', ox: 6, multi: 2, single: 0 },
+    { key: 'kanyu', label: '勧誘・販売に関係する法律', ox: 3, multi: 0, single: 0 },
+    { key: 'kyokai', label: '協会定款・諸規則', ox: 7, multi: 3, single: 0 },
+    { key: 'torihiki', label: '取引所定款・諸規則', ox: 6, multi: 0, single: 0 },
+    { key: 'kabu', label: '株式業務', ox: 6, multi: 1, single: 3 },
+    { key: 'saiken', label: '債券業務', ox: 5, multi: 0, single: 3 },
+    { key: 'toshin', label: '投資信託・投資法人', ox: 7, multi: 0, single: 2 },
+    { key: 'fuzui', label: '付随業務', ox: 0, multi: 1, single: 0 },
+    { key: 'kaisha', label: '株式会社法', ox: 5, multi: 1, single: 0 },
+    { key: 'keizai', label: '経済・金融・財政の常識', ox: 0, multi: 2, single: 0 },
+    { key: 'zaimu', label: '財務諸表と企業分析', ox: 5, multi: 0, single: 1 },
+    { key: 'zeisei', label: '証券税制', ox: 6, multi: 0, single: 1 },
+    { key: 'kiso', label: '証券市場の基礎知識', ox: 1, multi: 0, single: 1 },
+    { key: 'sales', label: 'セールス業務', ox: 5, multi: 0, single: 0 },
+    { key: 'deriv', label: 'デリバティブ取引', ox: 8, multi: 5, single: 4 }
+  ];
+
+  // answer が配列の五肢選択は「2つ選ぶ」形式
+  function isMulti(q) { return Array.isArray(q.answer); }
+
+  function result(points, max) { return { correct: points === max, points: points, max: max }; }
+
+  function gradeOx(q, ans) { return result(ans === q.answer ? OX_PT : 0, OX_PT); }
+
+  // 2つ選ぶ形式は正しい肢1つにつき5点。3つ以上の選択や重複は0点
+  function gradeMc(q, ans) {
+    if (!isMulti(q)) return result(ans === q.answer ? MC_PT : 0, MC_PT);
+    var ok = Array.isArray(ans) && ans.length <= q.answer.length &&
+      ans.every(function (v, i) { return ans.indexOf(v) === i; });
+    var hits = ok ? ans.filter(function (v) { return q.answer.indexOf(v) >= 0; }).length : 0;
+    return result(hits * MULTI_HIT_PT, MC_PT);
+  }
+
+  function grade(q, ans) { return typeof q.answer === 'boolean' ? gradeOx(q, ans) : gradeMc(q, ans); }
+
+  // 2つ選ぶ形式の選択操作。選択済みなら解除、2つ選んでいれば追加しない
+  function togglePick(cur, v) {
+    var a = Array.isArray(cur) ? cur.slice() : [];
+    var i = a.indexOf(v);
+    if (i >= 0) a.splice(i, 1);
+    else if (a.length < 2) a.push(v);
+    return a.sort(function (x, y) { return x - y; });
+  }
+
+  function formatAnswer(q, ans) {
+    if (ans === undefined || ans === null || (Array.isArray(ans) && !ans.length)) return '未回答';
+    if (typeof q.answer === 'boolean') return ans ? '○' : '×';
+    return [].concat(ans).map(function (v) { return v + '番'; }).join('・');
+  }
+
+  function chapterTestRate(points, max) { return max ? points / max : 0; }
 
   function emptyProgress() {
     return {
@@ -108,16 +160,49 @@
     return a.slice(0, k);
   }
 
-  function pick(chapters, field, n, rng) {
-    var alloc = allocate(chapters.map(function (c) { return c[field].length; }), n);
-    var out = [];
-    chapters.forEach(function (c, i) { out = out.concat(sample(c[field], alloc[i], rng)); });
-    return sample(out, out.length, rng);
+  // 分野配分どおりに選ぶ。分野の問題が足りない分は、同じ形式の残りから章の問題数に比例して補う
+  function pickType(data, type, filter, quotaKey, total, rng) {
+    var used = {}, out = [];
+    var all = data.chapters.map(function (c) { return c[type].filter(filter); });
+    BLUEPRINT.forEach(function (f) {
+      var pool = [].concat.apply([], all).filter(function (q) { return q.field === f.key; });
+      sample(pool, f[quotaKey], rng).forEach(function (q) { used[q.id] = f.key; out.push(q); });
+    });
+    var rest = all.map(function (qs) { return qs.filter(function (q) { return !used[q.id]; }); });
+    var alloc = allocate(rest.map(function (qs) { return qs.length; }), total - out.length);
+    rest.forEach(function (qs, i) { out = out.concat(sample(qs, alloc[i], rng)); });
+    return out;
   }
+
+  function fieldOrder(q) {
+    for (var i = 0; i < BLUEPRINT.length; i++) if (BLUEPRINT[i].key === q.field) return i;
+    return BLUEPRINT.length;
+  }
+
+  // 分野順に並べる（分野内は rng の順）
+  function byFieldOrder(qs, rng) {
+    return sample(qs, qs.length, rng).map(function (q, i) { return { q: q, i: i }; })
+      .sort(function (a, b) { return fieldOrder(a.q) - fieldOrder(b.q) || a.i - b.i; })
+      .map(function (x) { return x.q; });
+  }
+
+  function any() { return true; }
+  function notMulti(q) { return !isMulti(q); }
 
   function buildExam(data, rng) {
     rng = rng || Math.random;
-    return { ox: pick(data.chapters, 'ox', OX_N, rng), mc: pick(data.chapters, 'mc', MC_N, rng) };
+    var ox = pickType(data, 'ox', any, 'ox', OX_N, rng);
+    var multi = pickType(data, 'mc', isMulti, 'multi', MC_MULTI_N, rng);
+    var single = pickType(data, 'mc', notMulti, 'single', MC_SINGLE_N + MC_MULTI_N - multi.length, rng);
+    var mc = multi.concat(single);
+    // 問題数が少ないデータでは、2つ選ぶ形式の残りで五肢30問を補う
+    if (mc.length < MC_SINGLE_N + MC_MULTI_N) {
+      var ids = {};
+      mc.forEach(function (q) { ids[q.id] = true; });
+      var extra = [].concat.apply([], data.chapters.map(function (c) { return c.mc; })).filter(function (q) { return !ids[q.id]; });
+      mc = mc.concat(sample(extra, MC_SINGLE_N + MC_MULTI_N - mc.length, rng));
+    }
+    return { ox: byFieldOrder(ox, rng), mc: byFieldOrder(mc, rng) };
   }
 
   function chapterOf(id) {
@@ -125,27 +210,29 @@
     return m ? parseInt(m[1], 10) : 0;
   }
 
-  // answers: { [問題ID]: boolean(○×) | number(五肢の選択) }。キーが無い問題は未回答で0点。
+  // answers: { [問題ID]: boolean(○×) | number(1つ選ぶ) | number[](2つ選ぶ) }。キーが無い問題は未回答で0点。
   function scoreExam(exam, answers) {
     answers = answers || {};
-    var points = 0, byChapter = {};
-    function one(q, pt, grade) {
-      var ch = chapterOf(q.id);
-      var b = byChapter[ch] || (byChapter[ch] = { correct: 0, total: 0 });
-      b.total++;
-      if (Object.prototype.hasOwnProperty.call(answers, q.id) && answers[q.id] !== null && answers[q.id] !== undefined &&
-          grade(q, answers[q.id]).correct) {
-        b.correct++; points += pt;
-      }
+    var points = 0, byChapter = {}, byField = {};
+    function add(map, key, g) {
+      var b = map[key] || (map[key] = { correct: 0, total: 0, points: 0, max: 0 });
+      b.total++; b.max += g.max; b.points += g.points;
+      if (g.correct) b.correct++;
     }
-    exam.ox.forEach(function (q) { one(q, OX_PT, gradeOx); });
-    exam.mc.forEach(function (q) { one(q, MC_PT, gradeMc); });
-    return { points: points, max: 440, pass: points >= PASS_PT, byChapter: byChapter };
+    exam.ox.concat(exam.mc).forEach(function (q) {
+      var has = Object.prototype.hasOwnProperty.call(answers, q.id) && answers[q.id] !== null && answers[q.id] !== undefined;
+      var g = grade(q, has ? answers[q.id] : undefined);
+      points += g.points;
+      add(byChapter, chapterOf(q.id), g);
+      if (q.field) add(byField, q.field, g);
+    });
+    return { points: points, max: 440, pass: points >= PASS_PT, byChapter: byChapter, byField: byField };
   }
 
   var api = {
     STORAGE_KEY: KEY,
-    gradeOx: gradeOx, gradeMc: gradeMc,
+    gradeOx: gradeOx, gradeMc: gradeMc, grade: grade, isMulti: isMulti, togglePick: togglePick, formatAnswer: formatAnswer,
+    chapterTestRate: chapterTestRate, BLUEPRINT: BLUEPRINT, EXAM_MINUTES: EXAM_MINUTES,
     emptyProgress: emptyProgress, loadProgress: loadProgress, saveProgress: saveProgress, importProgress: importProgress,
     isChapterUnlocked: isChapterUnlocked, examUnlocked: examUnlocked,
     buildExam: buildExam, scoreExam: scoreExam
